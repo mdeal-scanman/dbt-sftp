@@ -1,0 +1,175 @@
+#!/bin/bash
+# First-boot setup for the SFTPGo server. Rendered by Terraform.
+# Files are stored in S3 bucket ${files_bucket}; this server holds only the OS,
+# SFTPGo and its small user database.
+set -euo pipefail
+exec > >(tee -a /var/log/dbt-sftp-setup.log) 2>&1
+
+REGION="${region}"
+export DEBIAN_FRONTEND=noninteractive
+
+# ---------- Base packages and automatic security updates ----------
+apt-get update -y
+apt-get install -y software-properties-common unattended-upgrades curl jq
+# Ubuntu 24.04 ships the AWS CLI as a snap, not an apt package.
+snap install aws-cli --classic
+export PATH="$PATH:/snap/bin"
+cat >/etc/apt/apt.conf.d/52dbt-auto-reboot <<'EOF'
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "08:00";
+EOF
+# 08:00 UTC = 3 AM US Eastern.
+
+# ---------- Free port 22 for SFTPGo: admins use AWS Systems Manager instead ----------
+systemctl disable --now ssh.socket ssh.service || true
+
+# ---------- SFTPGo ----------
+add-apt-repository -y ppa:sftpgo/sftpgo
+apt-get update -y
+if [ -n "${sftpgo_version}" ]; then
+  apt-get install -y "sftpgo=${sftpgo_version}*"
+  apt-mark hold sftpgo
+else
+  apt-get install -y sftpgo
+fi
+systemctl stop sftpgo || true
+
+param() { aws ssm get-parameter --region "$REGION" --with-decryption --name "$1" --query Parameter.Value --output text; }
+
+install -d -o sftpgo -g sftpgo -m 0750 /var/lib/sftpgo/certs /var/log/sftpgo
+param "/${name}/oidc-client-secret" > /etc/sftpgo/oidc_client_secret
+ADMIN_PASSWORD="$(param "/${name}/admin-password")"
+SMTP_PASSWORD="$(param "/${name}/smtp-password")"
+chown sftpgo:sftpgo /etc/sftpgo/oidc_client_secret
+chmod 0400 /etc/sftpgo/oidc_client_secret
+
+# Settings that apply before and after the HTTPS certificate exists.
+cat >/etc/sftpgo/dbt-base.env <<EOF
+SFTPGO_LOG_FILE_PATH=/var/log/sftpgo/sftpgo.log
+SFTPGO_DATA_PROVIDER__DRIVER=sqlite
+SFTPGO_DATA_PROVIDER__NAME=/var/lib/sftpgo/sftpgo.db
+SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN=true
+SFTPGO_DEFAULT_ADMIN_USERNAME=admin
+SFTPGO_DEFAULT_ADMIN_PASSWORD=$ADMIN_PASSWORD
+SFTPGO_SFTPD__BINDINGS__0__PORT=22
+SFTPGO_COMMON__DEFENDER__ENABLED=true
+SFTPGO_COMMON__DEFENDER__THRESHOLD=10
+SFTPGO_COMMON__DEFENDER__SCORE_INVALID=2
+SFTPGO_COMMON__DEFENDER__BAN_TIME=30
+SFTPGO_ACME__DOMAINS=${hostname}
+SFTPGO_ACME__EMAIL=${acme_email}
+SFTPGO_ACME__CERTS_PATH=/var/lib/sftpgo/certs
+SFTPGO_ACME__HTTP01_CHALLENGE__PORT=80
+SFTPGO_SMTP__HOST=email-smtp.$REGION.amazonaws.com
+SFTPGO_SMTP__PORT=587
+SFTPGO_SMTP__ENCRYPTION=2
+SFTPGO_SMTP__AUTH_TYPE=0
+SFTPGO_SMTP__USER=${smtp_user}
+SFTPGO_SMTP__PASSWORD=$SMTP_PASSWORD
+SFTPGO_SMTP__FROM=${notify_from}
+SFTPGO_HTTPD__BINDINGS__0__PORT=0
+EOF
+chmod 0600 /etc/sftpgo/dbt-base.env
+
+# Settings switched on once the certificate is in place (see dbt-sftp-cert below).
+cat >/etc/sftpgo/dbt-https.env.pending <<EOF
+SFTPGO_HTTPD__BINDINGS__0__PORT=443
+SFTPGO_HTTPD__BINDINGS__0__ENABLE_HTTPS=true
+SFTPGO_HTTPD__BINDINGS__0__ENABLE_REST_API=false
+SFTPGO_HTTPD__CERTIFICATE_FILE=/var/lib/sftpgo/certs/${hostname}.crt
+SFTPGO_HTTPD__CERTIFICATE_KEY_FILE=/var/lib/sftpgo/certs/${hostname}.key
+SFTPGO_HTTPD__BINDINGS__0__SECURITY__ENABLED=true
+SFTPGO_HTTPD__BINDINGS__0__SECURITY__STS_SECONDS=31536000
+SFTPGO_HTTPD__BINDINGS__0__OIDC__CLIENT_ID=${oidc_client_id}
+SFTPGO_HTTPD__BINDINGS__0__OIDC__CLIENT_SECRET_FILE=/etc/sftpgo/oidc_client_secret
+SFTPGO_HTTPD__BINDINGS__0__OIDC__CONFIG_URL=${oidc_config_url}
+SFTPGO_HTTPD__BINDINGS__0__OIDC__REDIRECT_BASE_URL=https://${hostname}
+SFTPGO_HTTPD__BINDINGS__0__OIDC__USERNAME_FIELD=email
+SFTPGO_HTTPD__BINDINGS__0__OIDC__IMPLICIT_ROLES=true
+SFTPGO_HTTPD__BINDINGS__0__OIDC__REQUIRE_VERIFIED_EMAIL=false
+EOF
+chmod 0600 /etc/sftpgo/dbt-https.env.pending
+touch /etc/sftpgo/dbt-https.env
+
+# Let SFTPGo use ports 22, 80 and 443, and load our settings.
+mkdir -p /etc/systemd/system/sftpgo.service.d
+cat >/etc/systemd/system/sftpgo.service.d/dbt.conf <<'EOF'
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+EnvironmentFile=/etc/sftpgo/dbt-base.env
+EnvironmentFile=-/etc/sftpgo/dbt-https.env
+EOF
+
+# ---------- HTTPS certificate: retried every 10 minutes until DNS points here ----------
+cat >/usr/local/sbin/dbt-sftp-cert <<'EOF'
+#!/bin/bash
+# Gets the first Let's Encrypt certificate once sftp DNS points at this server,
+# then turns on the HTTPS dashboard. SFTPGo renews it on its own after that.
+set -euo pipefail
+CERT="/var/lib/sftpgo/certs/${hostname}.crt"
+if [ -s /etc/sftpgo/dbt-https.env ]; then exit 0; fi
+if [ ! -s "$CERT" ]; then
+  set -a; . /etc/sftpgo/dbt-base.env; set +a
+  sftpgo acme run -c /etc/sftpgo || exit 0
+  chown -R sftpgo:sftpgo /var/lib/sftpgo/certs
+fi
+if [ -s "$CERT" ]; then
+  cp /etc/sftpgo/dbt-https.env.pending /etc/sftpgo/dbt-https.env
+  systemctl restart sftpgo
+  systemctl disable --now dbt-sftp-cert.timer
+fi
+EOF
+chmod 0755 /usr/local/sbin/dbt-sftp-cert
+
+cat >/etc/systemd/system/dbt-sftp-cert.service <<'EOF'
+[Unit]
+Description=Get first HTTPS certificate for SFTPGo
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dbt-sftp-cert
+EOF
+cat >/etc/systemd/system/dbt-sftp-cert.timer <<'EOF'
+[Unit]
+Description=Retry first HTTPS certificate every 10 minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target
+EOF
+
+# ---------- CloudWatch agent: activity log + disk and memory metrics ----------
+curl -sSfLo /tmp/cwagent.deb https://s3.$REGION.amazonaws.com/amazoncloudwatch-agent-$REGION/ubuntu/arm64/latest/amazon-cloudwatch-agent.deb
+dpkg -i /tmp/cwagent.deb
+cat >/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'EOF'
+{
+  "agent": { "run_as_user": "root" },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          { "file_path": "/var/log/sftpgo/sftpgo.log", "log_group_name": "${log_group}", "log_stream_name": "{instance_id}" }
+        ]
+      }
+    }
+  },
+  "metrics": {
+    "namespace": "DBT/SFTP",
+    "append_dimensions": { "InstanceId": "$${aws:InstanceId}" },
+    "aggregation_dimensions": [["InstanceId"]],
+    "metrics_collected": {
+      "disk": { "measurement": ["used_percent"], "resources": ["/"] },
+      "mem": { "measurement": ["mem_used_percent"] }
+    }
+  }
+}
+EOF
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+# ---------- Start ----------
+systemctl daemon-reload
+systemctl enable --now sftpgo
+systemctl enable --now dbt-sftp-cert.timer
+echo "dbt-sftp setup finished"
