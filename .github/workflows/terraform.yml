@@ -37,30 +37,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: us-east-1
-
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.10.5
 
-      - name: Init
-        run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
-
+      # Always checked, even before AWS is set up.
       - name: Format and validate
         run: |
           terraform fmt -check -recursive
+          terraform init -input=false -backend=false
           terraform validate
 
+      # The steps below need the one-time bootstrap (README, steps 1 and 2).
+      # Until the AWS_DEPLOY_ROLE_ARN variable exists they are skipped.
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Init
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        run: terraform init -input=false -reconfigure -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
       - name: Plan
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
         run: terraform plan -input=false -out=tfplan
 
       - name: Apply
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: terraform apply -input=false tfplan
 
       - name: Show DNS records for Wix
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: terraform output wix_dns_records
+
+      - name: AWS not set up yet
+        if: vars.AWS_DEPLOY_ROLE_ARN == ''
+        run: echo "::notice::Plan and apply skipped. Do the bootstrap in README steps 1 and 2 first."
