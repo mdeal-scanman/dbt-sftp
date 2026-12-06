@@ -62,7 +62,18 @@ jobs:
 
       - name: Plan
         if: vars.AWS_DEPLOY_ROLE_ARN != ''
-        run: terraform plan -input=false -out=tfplan
+        run: |
+          terraform plan -input=false -out=tfplan -no-color | tee plan.txt
+          {
+            echo '### Terraform plan'
+            grep -E '^(Plan:|No changes)' plan.txt || true
+            echo '<details><summary>Full plan</summary>'
+            echo
+            echo '```'
+            cat plan.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Apply
         if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
