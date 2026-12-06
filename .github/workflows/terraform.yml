@@ -63,6 +63,7 @@ jobs:
       - name: Plan
         if: vars.AWS_DEPLOY_ROLE_ARN != ''
         run: |
+          set -o pipefail
           terraform plan -input=false -out=tfplan -no-color | tee plan.txt
           {
             echo '### Terraform plan'
