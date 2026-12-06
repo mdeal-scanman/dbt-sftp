@@ -69,7 +69,7 @@ resource "aws_security_group" "server" {
   }
 
   ingress {
-    description = "HTTP: Let's Encrypt certificate checks only"
+    description = "HTTP: Lets Encrypt certificate checks only"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
