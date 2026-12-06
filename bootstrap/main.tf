@@ -28,6 +28,12 @@ variable "github_repo" {
   default     = "mdeal-scanman/dbt-sftp"
 }
 
+variable "github_repo_with_ids" {
+  description = "Same repository as owner@ownerID/name@repoID, as it appears in GitHub's sign-in token."
+  type        = string
+  default     = "mdeal-scanman@365230867/dbt-sftp@1484791492"
+}
+
 data "aws_caller_identity" "current" {}
 
 locals {
@@ -87,7 +93,12 @@ data "aws_iam_policy_document" "github_trust" {
     condition {
       test     = "StringLike"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:*"]
+      # GitHub now puts the owner and repository IDs in the subject
+      # (repo:owner@ID/name@ID:...); the plain form is kept for older tokens.
+      values = [
+        "repo:${var.github_repo}:*",
+        "repo:${var.github_repo_with_ids}:*",
+      ]
     }
   }
 }
