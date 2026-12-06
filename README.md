@@ -23,15 +23,14 @@ No admin SSH: open a shell from the AWS console under **Systems Manager > Sessio
 
 ## First-time setup (about 30 minutes, once)
 
-1. **Bootstrap AWS** (from the AWS console, in us-east-1, open **CloudShell**):
+1. **Bootstrap AWS** (AWS console, region N. Virginia, open **CloudShell**):
+   upload `bootstrap/main.tf` with **Actions > Upload file**, then run
    ```bash
-   sudo yum install -y yum-utils
-   sudo yum-config-manager --add-repo https://rpm.releases.hashicorp.com/AmazonLinux/hashicorp.repo
-   sudo yum -y install terraform
-   git clone https://github.com/mdeal-scanman/dbt-sftp.git   # sign in with a GitHub token
-   cd dbt-sftp/bootstrap && terraform init && terraform apply
+   mkdir -p ~/bootstrap && mv ~/main.tf ~/bootstrap/ && cd ~/bootstrap
+   curl -sSLo tf.zip "https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_linux_$( [ "$(uname -m)" = aarch64 ] && echo arm64 || echo amd64 ).zip"
+   unzip -oq tf.zip terraform && ./terraform init && ./terraform apply
    ```
-   Note the two outputs: `state_bucket` and `deploy_role_arn`.
+   Note the two outputs: `state_bucket` and `deploy_role_arn`. (Done 2026-12-06 in account 021913935667.)
 
 2. **GitHub settings** (repository > Settings > Secrets and variables > Actions > Variables):
 
