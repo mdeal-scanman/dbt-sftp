@@ -31,11 +31,21 @@ variable "notify_from" {
 variable "alert_email" {
   description = "Where server alarms (down, disk full, failed logins) are emailed. Set in GitHub variable ALERT_EMAIL."
   type        = string
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alert_email))
+    error_message = "Must be a single email address, for example you@dealbusinesstech.com."
+  }
 }
 
 variable "acme_email" {
   description = "Contact email for the Let's Encrypt certificate."
   type        = string
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.acme_email))
+    error_message = "Must be a single email address, for example you@dealbusinesstech.com."
+  }
 }
 
 variable "instance_type" {
