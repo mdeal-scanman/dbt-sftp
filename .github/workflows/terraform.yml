@@ -1,0 +1,89 @@
+name: terraform
+
+# Pull request  -> shows the plan (what would change) as a comment-free job log.
+# Merge to main -> applies it. Merging the pull request is the approval.
+on:
+  pull_request:
+    paths: ["infra/**", ".github/workflows/terraform.yml"]
+  push:
+    branches: [main]
+    paths: ["infra/**", ".github/workflows/terraform.yml"]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # sign in to AWS without stored keys
+  contents: read
+
+concurrency:
+  group: terraform
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+  TF_VAR_acme_email: ${{ vars.ACME_EMAIL }}
+  TF_VAR_google_client_id: ${{ vars.GOOGLE_CLIENT_ID }}
+  TF_VAR_google_client_secret: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+  TF_VAR_microsoft_tenant_id: ${{ vars.MICROSOFT_TENANT_ID }}
+  TF_VAR_microsoft_client_id: ${{ vars.MICROSOFT_CLIENT_ID }}
+  TF_VAR_microsoft_client_secret: ${{ secrets.MICROSOFT_CLIENT_SECRET }}
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      # Always checked, even before AWS is set up.
+      - name: Format and validate
+        run: |
+          terraform fmt -check -recursive
+          terraform init -input=false -backend=false
+          terraform validate
+
+      # The steps below need the one-time bootstrap (README, steps 1 and 2).
+      # Until the AWS_DEPLOY_ROLE_ARN variable exists they are skipped.
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Init
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        run: terraform init -input=false -reconfigure -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: Plan
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        run: |
+          set -o pipefail
+          terraform plan -input=false -out=tfplan -no-color | tee plan.txt
+          {
+            echo '### Terraform plan'
+            grep -E '^(Plan:|No changes)' plan.txt || true
+            echo '<details><summary>Full plan</summary>'
+            echo
+            echo '```'
+            cat plan.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply
+        if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: terraform apply -input=false tfplan
+
+      - name: Show DNS records for Wix
+        if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: terraform output wix_dns_records
+
+      - name: AWS not set up yet
+        if: vars.AWS_DEPLOY_ROLE_ARN == ''
+        run: echo "::notice::Plan and apply skipped. Do the bootstrap in README steps 1 and 2 first."
