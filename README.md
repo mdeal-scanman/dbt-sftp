@@ -87,9 +87,9 @@ Notifications, inbox (upload-only share link) and reports are set up under
 ## Rebuilding the server
 
 Files live in S3 and are never on the server. The SFTPGo user database lives on the server
-disk, which is snapshotted nightly and kept if the server is replaced
-(`delete_on_termination = false`). Restoring users onto a new server means attaching that
-volume or exporting a backup from the dashboard first (Maintenance > Backup).
+disk, which is snapshotted nightly (14 kept). Changing the hostname, `ACME_EMAIL` or the
+notification sender rebuilds the server, so before that, export users from the dashboard
+(Maintenance > Backup) and restore them on the new server, or restore from a snapshot.
 
 ## Known items to check on the first test deploy
 

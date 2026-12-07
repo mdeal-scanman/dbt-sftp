@@ -9,6 +9,11 @@ on:
     branches: [main]
     paths: ["infra/**", ".github/workflows/terraform.yml"]
   workflow_dispatch:
+    inputs:
+      replace:
+        description: "Resource to rebuild, e.g. aws_instance.server (leave empty for a normal run)"
+        required: false
+        default: ""
 
 permissions:
   id-token: write # sign in to AWS without stored keys
@@ -64,7 +69,9 @@ jobs:
         if: vars.AWS_DEPLOY_ROLE_ARN != ''
         run: |
           set -o pipefail
-          terraform plan -input=false -out=tfplan -no-color | tee plan.txt
+          REPLACE=""
+          if [ -n "${{ inputs.replace }}" ]; then REPLACE="-replace=${{ inputs.replace }}"; fi
+          terraform plan -input=false -out=tfplan -no-color $REPLACE | tee plan.txt
           {
             echo '### Terraform plan'
             grep -E '^(Plan:|No changes)' plan.txt || true
