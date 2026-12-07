@@ -51,6 +51,17 @@ locals {
   })
 }
 
+# The boot script only runs on a new server, so a change to any value baked
+# into it rebuilds the server. Files are in S3; users come back from a snapshot
+# or a dashboard backup (README, "Rebuilding the server").
+resource "terraform_data" "boot_settings" {
+  input = {
+    hostname    = var.hostname
+    acme_email  = var.acme_email
+    notify_from = var.notify_from
+  }
+}
+
 resource "aws_instance" "server" {
   ami                    = data.aws_ssm_parameter.ubuntu_arm64.value
   instance_type          = var.instance_type
@@ -69,7 +80,7 @@ resource "aws_instance" "server" {
     volume_type           = "gp3"
     volume_size           = var.root_volume_gb
     encrypted             = true
-    delete_on_termination = false
+    delete_on_termination = true # nightly snapshots keep the user database
     tags = {
       Name     = var.name
       Snapshot = "daily"
@@ -79,9 +90,10 @@ resource "aws_instance" "server" {
   tags = { Name = var.name }
 
   lifecycle {
-    # New Ubuntu images and boot-script edits should not rebuild a running server.
-    # Rebuild on purpose with: terraform apply -replace=aws_instance.server
-    ignore_changes = [ami, user_data]
+    # New Ubuntu images should not rebuild a running server. Settings baked into
+    # the boot script (hostname, emails, sign-in) rebuild it on purpose, below.
+    ignore_changes       = [ami, user_data]
+    replace_triggered_by = [terraform_data.boot_settings]
   }
 
   depends_on = [aws_ssm_parameter.admin_password, aws_ssm_parameter.oidc_client_secret, aws_ssm_parameter.smtp_password]
