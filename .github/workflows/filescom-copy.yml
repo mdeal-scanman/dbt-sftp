@@ -66,23 +66,51 @@ jobs:
             echo '</details>'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: aws-actions/configure-aws-credentials@v4
-        if: inputs.mode == 'copy'
-        with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: us-east-1
-          role-duration-seconds: 21600
-
+      # The deploy role's sessions last 1 hour, so the copy runs in 50-minute
+      # rounds, signing in to AWS again before each round. A round that ends
+      # early means everything has been copied.
       - name: Copy to S3
         if: inputs.mode == 'copy'
+        env:
+          ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          AWS_REGION: us-east-1
         run: |
-          set -o pipefail
+          set -u +e
+          signin() {
+            TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+            CREDS=$(aws sts assume-role-with-web-identity --role-arn "$ROLE_ARN" \
+              --role-session-name filescom-copy --web-identity-token "$TOKEN" \
+              --duration-seconds 3600 --query Credentials --output json)
+            export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r .AccessKeyId)
+            export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r .SecretAccessKey)
+            export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r .SessionToken)
+            echo "::add-mask::$AWS_SECRET_ACCESS_KEY"
+            echo "::add-mask::$AWS_SESSION_TOKEN"
+          }
+          signin
           BUCKET="dbt-sftp-files-$(aws sts get-caller-identity --query Account --output text)"
-          rclone copy filescom: "s3:${BUCKET}/filescom-import/" \
-            --transfers 16 --checkers 32 --stats 1m --stats-one-line -v 2>&1 | tail -n 200
+          DONE=no
+          for ROUND in 1 2 3 4 5 6; do
+            [ "$ROUND" -gt 1 ] && signin
+            echo "=== Round $ROUND ==="
+            START=$(date +%s)
+            rclone copy filescom: "s3:${BUCKET}/filescom-import/" \
+              --transfers 16 --checkers 32 --max-duration 50m \
+              --stats 2m --stats-one-line --stats-log-level NOTICE --log-level NOTICE
+            RC=$?
+            ELAPSED=$(( $(date +%s) - START ))
+            echo "Round $ROUND exit $RC after $((ELAPSED/60)) minutes"
+            if [ "$ELAPSED" -lt 2940 ]; then
+              [ "$RC" -eq 0 ] && DONE=yes
+              break
+            fi
+          done
           {
-            echo '### Copied to s3://'"$BUCKET"'/filescom-import/'
+            echo "### Copy finished: $DONE"
+            echo 'If "no", run the copy again; it continues where it stopped.'
             echo '```'
             rclone size "s3:${BUCKET}/filescom-import/"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$DONE" = yes ]
