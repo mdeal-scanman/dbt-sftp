@@ -1,0 +1,88 @@
+name: filescom-copy
+
+# Copies files from Files.com into the new site's S3 bucket. Run by hand only
+# (Actions > filescom-copy > Run workflow). It never deletes or changes
+# anything on Files.com: it only reads from it.
+#
+#   inventory  lists the Files.com top-level folders and their sizes (writes nothing)
+#   copy       copies the whole Files.com site to s3://<files bucket>/filescom-import/
+#              Safe to run again: only new or changed files are copied.
+#
+# Needs the repository secret FILESCOM_API_KEY (a read-only Files.com API key)
+# and the variable FILESCOM_SITE (e.g. yoursite.files.com).
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "inventory or copy"
+        required: true
+        default: inventory
+        type: choice
+        options: [inventory, copy]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: filescom-copy
+  cancel-in-progress: false
+
+env:
+  RCLONE_CONFIG_FILESCOM_TYPE: filescom
+  RCLONE_CONFIG_FILESCOM_SITE: ${{ vars.FILESCOM_SITE }}
+  RCLONE_CONFIG_FILESCOM_API_KEY: ${{ secrets.FILESCOM_API_KEY }}
+  RCLONE_CONFIG_S3_TYPE: s3
+  RCLONE_CONFIG_S3_PROVIDER: AWS
+  RCLONE_CONFIG_S3_ENV_AUTH: "true"
+  RCLONE_CONFIG_S3_REGION: us-east-1
+  RCLONE_CONFIG_S3_NO_CHECK_BUCKET: "true"
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Inventory
+        run: |
+          set -o pipefail
+          {
+            echo '### Files.com top-level folders'
+            echo '```'
+            rclone lsd filescom: 
+            echo '```'
+            echo '### Total size'
+            echo '```'
+            rclone size filescom:
+            echo '```'
+            echo '<details><summary>Folders two levels deep</summary>'
+            echo
+            echo '```'
+            rclone lsf -R --dirs-only --max-depth 2 filescom:
+            echo '```'
+            echo '</details>'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: inputs.mode == 'copy'
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 21600
+
+      - name: Copy to S3
+        if: inputs.mode == 'copy'
+        run: |
+          set -o pipefail
+          BUCKET="dbt-sftp-files-$(aws sts get-caller-identity --query Account --output text)"
+          rclone copy filescom: "s3:${BUCKET}/filescom-import/" \
+            --transfers 16 --checkers 32 --stats 1m --stats-one-line -v 2>&1 | tail -n 200
+          {
+            echo '### Copied to s3://'"$BUCKET"'/filescom-import/'
+            echo '```'
+            rclone size "s3:${BUCKET}/filescom-import/"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
